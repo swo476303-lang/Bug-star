@@ -5,6 +5,13 @@ const port = Number(process.env.BOT_PORT || 19132)
 const username = process.env.BOT_USERNAME || 'StarrNovaBot'
 const TARGET = { x: -160, y: 59, z: -65 }
 let attempt = 0
+async function pingServer () {
+  try {
+    const r = await bedrock.ping({ host, port, transport: 'raknet', timeout: 10000 })
+    console.log('[bot] PING OK', JSON.stringify(r))
+  } catch (e) { console.log('[bot] PING FAIL', e && e.message) }
+}
+pingServer()
 function start () {
   attempt++
   console.log(`[bot] attempt ${attempt} connecting ${host}:${port} ${new Date().toISOString()}`)
@@ -48,9 +55,10 @@ function start () {
     if (p.message.includes('箱子在哪')) chat(`箱子在你座標 ${TARGET.x} ${TARGET.y} ${TARGET.z} 旁邊`)
   })
   client.on('kick', (p) => console.log('[bot] KICK', JSON.stringify(p)))
+  client.on('disconnect', (p) => console.log('[bot] DISCONNECT', JSON.stringify(p)))
   client.on('error', (e) => console.error('[bot] error', e && e.message))
   let closed = false
-  client.on('close', () => { if (closed) return; closed = true; console.log('[bot] closed spawned=' + spawned + ' reconnect 20s'); setTimeout(start, 20000) })
+  client.on('close', () => { if (closed) return; closed = true; console.log('[bot] closed spawned=' + spawned + ' attempt=' + attempt); if (!spawned && attempt >= 3) { console.log('[bot] DIAGNOSTIC EXIT after 3 failed attempts'); process.exit(1) } setTimeout(start, 20000) })
   setInterval(() => {
     if (!spawned || !myPos) return
     const dest = (target && target.position) ? target.position : TARGET
