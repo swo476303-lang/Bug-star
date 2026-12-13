@@ -1,1 +1,10 @@
-{"name":"starrbot","version":"1.1.0","private":true,"dependencies":{"bedrock-protocol":"^3.61.0","minecraft-data":"^3.117.0"}}
+{
+  "name": "starrbot",
+  "version": "1.1.0",
+  "private": true,
+  "dependencies": {
+    "bedrock-protocol": "^3.61.0",
+    "minecraft-data": "^3.117.0",
+    "nethernet": "^1.1.2"
+  }
+}

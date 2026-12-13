@@ -1,12 +1,9 @@
 // Starr nova Bedrock bot - runs on GitHub Actions (UDP available there).
-// 1.26.70 (protocol 2259) support patch on top of bedrock-protocol 3.61.0 /
-// minecraft-data (which stop at 1.26.60 / 2225):
-//  - register 1.26.70=2259 and alias its data to 1.26.60
-//  - join-path packet deltas 2225->2259: NetworkSettings appends u8,
-//    ResourcePackStack editor-packs bool becomes u8 flags (same byte),
-//    StartGame appends optional managedChat
-//  - BDS 1.26.70 speaks only NetherNet, so transport is left unset and
-//    discovery tries RakNet + NetherNet; do NOT force raknet.
+// 1.26.70 (protocol 2259) support patch on bedrock-protocol 3.61.0 /
+// minecraft-data (stop at 1.26.60 / 2225), plus HTTP NetherNet signalling:
+// BDS 1.26.70 dedicated servers are joined via POST https://host:port/v1/join/{id}
+// with a full SDP offer (non-trickle), NOT LAN discovery (UDP 7551) which
+// bedrock-protocol's auto-discovery uses and which can never reach Aternos.
 function patch12670 () {
   const versions = require('minecraft-data/minecraft-data/data/bedrock/common/protocolVersions.json')
   if (!versions.some(v => v.minecraftVersion === '1.26.70')) {
@@ -27,24 +24,81 @@ function patch12670 () {
 }
 patch12670()
 const bedrock = require('bedrock-protocol')
+const { SignalStructure, SignalType } = require('nethernet/src/signalling')
 
 const host = process.env.BOT_HOST || 'Cheng1212.aternos.me'
 const port = Number(process.env.BOT_PORT || 19132)
 const username = process.env.BOT_USERNAME || 'StarrNovaBot'
 const TARGET = { x: -160, y: 59, z: -65 }
 let attempt = 0
+let spawnedOnce = false
 
-function start () {
+async function joinInfo () {
+  try {
+    const r = await fetch(`https://${host}:${port}/v1/join`, { signal: AbortSignal.timeout(10000) })
+    const j = await r.json()
+    console.log('[bot] /v1/join', r.status, JSON.stringify(j))
+    return j
+  } catch (e) { console.log('[bot] /v1/join failed', e.message); return null }
+}
+
+// Intercept the nethernet client's signals and do HTTP signalling instead of LAN.
+function installHttpSignalling (client) {
+  const nc = client.connection.nethernet
+  const candidates = []
+  let offerSent = false
+  nc.signalHandler = (signal) => {
+    if (signal.type === SignalType.CandidateAdd) { candidates.push(signal.data); return }
+    if (signal.type !== SignalType.ConnectRequest) { console.log('[sig] ignore', signal.type, signal.data); return }
+    if (offerSent) return; offerSent = true
+    ;(async () => {
+      // Non-trickle: wait briefly for ICE candidates, then embed them in the offer.
+      await new Promise(r => setTimeout(r, 2500))
+      let sdp = signal.data
+      const extra = candidates.filter(c => c && !sdp.includes(c)).map(c => 'a=' + c.replace(/^candidate:/, 'candidate:'))
+      if (extra.length) {
+        const lines = sdp.split(/\r?\n/).filter(Boolean)
+        // append candidates after the last m= section's lines (end is fine for one m section bundle)
+        sdp = lines.concat(extra).join('\r\n') + '\r\n'
+      }
+      console.log('[sig] POST offer candidates=' + candidates.length)
+      const id = String(nc.networkId)
+      const r = await fetch(`https://${host}:${port}/v1/join/${id}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/sdp' },
+        body: sdp,
+        signal: AbortSignal.timeout(30000)
+      })
+      const answer = await r.text()
+      console.log('[sig] answer status', r.status, 'len', answer.length, answer.slice(0, 200).replace(/\r?\n/g, ' | '))
+      if (!r.ok) throw new Error('signalling HTTP ' + r.status)
+      nc.handleSignal(new SignalStructure(SignalType.ConnectResponse, nc.connectionId, answer, nc.serverNetworkId))
+    })().catch(e => { console.log('[sig] ERROR', e.message); try { client.close() } catch {} })
+  }
+  nc._externalSignaling = true
+  if (nc._pendingConnect) { nc._pendingConnect = false; nc.startOffer() }
+}
+
+async function start () {
   attempt++
-  console.log(`[bot] attempt ${attempt} connecting ${host}:${port} as ${username} version 1.26.70 ${new Date().toISOString()}`)
+  const info = await joinInfo()
+  if (info && /offline/i.test(info.name || '')) {
+    console.log('[bot] server offline, retry in 60s')
+    return setTimeout(start, 60000)
+  }
+  console.log(`[bot] attempt ${attempt} connecting ${host}:${port} as ${username} version 1.26.70 http-signalling ${new Date().toISOString()}`)
   let client
   try {
     client = bedrock.createClient({
       host, port, username, offline: true,
       version: '1.26.70',
-      connectTimeout: 60000, pingTimeout: 15000
+      transport: 'nethernet',
+      nethernet: { signalling: 'http', networkId: 1n },
+      skipPing: true,
+      connectTimeout: 90000, pingTimeout: 15000
     })
-  } catch (e) { console.error('[bot] create failed', e.message); return setTimeout(start, 15000) }
+  } catch (e) { console.error('[bot] create failed', e.message); return setTimeout(start, 20000) }
+  client.once('connect_allowed', () => { try { installHttpSignalling(client) } catch (e) { console.log('[sig] install failed', e.message) } })
   let myRuntimeId = null; let myPos = null; let target = null; let spawned = false; let tick = 0n
   const chat = (message) => {
     try {
@@ -58,7 +112,7 @@ function start () {
   }
   client.on('join', () => console.log('[bot] JOINED'))
   client.on('spawn', () => {
-    spawned = true
+    spawned = true; spawnedOnce = true
     console.log('[bot] SPAWNED as', client.username, 'pos', JSON.stringify(myPos))
     setTimeout(() => chat('我來了 我進來了 先去你那邊'), 2000)
     setTimeout(() => chat('箱子放你座標旁邊 我開始收集下礦 東西都塞箱子'), 6000)
@@ -89,6 +143,10 @@ function start () {
     console.log('[bot] closed spawned=' + spawned + ' attempt=' + attempt)
     setTimeout(start, spawned ? 10000 : 20000)
   })
+  // Diagnostic bound: if never spawned after several attempts, exit so the run ends.
+  setTimeout(() => {
+    if (!spawnedOnce && attempt >= 6) { console.log('[bot] giving up after ' + attempt + ' attempts'); process.exit(1) }
+  }, 300000)
   const moveTimer = setInterval(() => {
     if (closed) return clearInterval(moveTimer)
     if (!spawned || !myPos) return
