@@ -4,7 +4,8 @@
 // publishes the address to ntfy, then the bot joins via localhost.
 const { spawn, execSync } = require('child_process')
 const fs = require('fs')
-const https = require('https')
+const http = require('http')
+const crypto = require('crypto')
 const path = require('path')
 
 const NTFY = 'https://ntfy.sh/starrnova-mc-9f3k7x2q8w'
@@ -54,6 +55,17 @@ function patch12670 () {
 patch12670()
 const bedrock = require('bedrock-protocol')
 const { SignalStructure, SignalType } = require('nethernet/src/signalling')
+const { attachIdentity } = require('nethernet/src/identity')
+const idKeys = crypto.generateKeyPairSync('ec', { namedCurve: 'P-384' })
+function makeToken () {
+  const b64u = b => Buffer.from(b).toString('base64url')
+  const cpk = idKeys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
+  const now = Math.floor(Date.now() / 1000)
+  const header = b64u(JSON.stringify({ alg: 'ES384', typ: 'JWT' }))
+  const payload = b64u(JSON.stringify({ cpk, exp: now + 86400, iat: now, iss: 'self', nbf: now - 60, xid: '0', xname: username }))
+  const sig = crypto.sign('SHA384', Buffer.from(header + '.' + payload), { key: idKeys.privateKey, dsaEncoding: 'ieee-p1363' })
+  return header + '.' + payload + '.' + b64u(sig)
+}
 
 const host = '127.0.0.1'
 const port = 19132
@@ -65,7 +77,7 @@ let publicAddr = 'starting'
 // HTTPS to local BDS signalling (self-signed cert -> ignore)
 function localHttps (method, p, body) {
   return new Promise((resolve, reject) => {
-    const req = https.request({ host, port, path: p, method, rejectUnauthorized: false, timeout: 30000, headers: body ? { 'content-type': 'application/sdp' } : {} }, (res) => {
+    const req = http.request({ host, port, path: p, method, timeout: 30000, headers: body ? { 'content-type': 'application/sdp' } : {} }, (res) => {
       let d = ''; res.on('data', c => { d += c }); res.on('end', () => resolve({ status: res.statusCode, body: d }))
     })
     req.on('error', reject); req.on('timeout', () => req.destroy(new Error('timeout')))
@@ -87,9 +99,10 @@ function installHttpSignalling (client) {
       let sdp = signal.data
       const extra = candidates.filter(c => c && !sdp.includes(c)).map(c => 'a=' + c)
       if (extra.length) sdp = sdp.split(/\r?\n/).filter(Boolean).concat(extra).join('\r\n') + '\r\n'
+      try { sdp = attachIdentity(sdp, { privateKey: idKeys.privateKey, token: makeToken(), domain: 'self' }); console.log('[sig] identity attached') } catch (e) { console.log('[sig] identity failed', e.message) }
       const id = String(nc.networkId)
       const r = await localHttps('POST', `/v1/join/${id}`, sdp)
-      console.log('[sig] answer', r.status, 'len', r.body.length)
+      console.log('[sig] answer', r.status, 'len', r.body.length, r.body.slice(0, 120))
       publish(`bot signalling answer ${r.status} addr=${publicAddr}`)
       if (r.status >= 400) throw new Error('signalling HTTP ' + r.status)
       nc.handleSignal(new SignalStructure(SignalType.ConnectResponse, nc.connectionId, r.body, nc.serverNetworkId))
