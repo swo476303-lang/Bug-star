@@ -1,36 +1,66 @@
 // Starr nova self-hosted Bedrock server + bot, runs on GitHub Actions.
-// Downloads BDS, starts it (online-mode=false, nethernet), exposes the
-// NetherNet signalling TCP port via bore.pub + cloudflared quick tunnel,
-// publishes the address to ntfy, then the bot joins via localhost.
+// Downloads BDS (online-mode=false, nethernet), exposes signalling via
+// bore.pub (deterministic ports first) + cloudflared, bot joins via
+// localhost HTTP signalling (vanillaClient style), status is written back
+// to the public repo STATUS.json with the Actions GITHUB_TOKEN and also
+// emitted as ::notice annotations (publicly readable). States are kept
+// separate: ADDRESS / JOINED / SPAWNED / ERROR. An address is only
+// trustworthy once state=SPAWNED.
 const { spawn, execSync } = require('child_process')
 const fs = require('fs')
 const http = require('http')
-const crypto = require('crypto')
 const path = require('path')
 
+const REPO = 'swo476303-lang/Bug-star'
 const NTFY = 'https://ntfy.sh/starrnova-mc-9f3k7x2q8w'
-let ghToken = null; let ghIssue = null; let pubChain = Promise.resolve()
-try {
-  const cfg = fs.readFileSync(path.join(process.cwd(), '..', '.git', 'config'), 'utf8')
-  const m = cfg.match(/AUTHORIZATION: basic ([A-Za-z0-9+/=]+)/i)
-  if (m) ghToken = Buffer.from(m[1], 'base64').toString().split(':').slice(1).join(':')
-} catch {}
-function publish (msg) {
-  console.log('[publish]', msg)
-  try { fetch(NTFY, { method: 'POST', body: msg }).catch(() => {}) } catch {}
-  if (!ghToken) return
-  pubChain = pubChain.then(async () => {
-    const headers = { authorization: 'Bearer ' + ghToken, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'starrbot' }
+let ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || null
+if (!ghToken) {
+  try {
+    const cfg = fs.readFileSync(path.join(process.cwd(), '..', '.git', 'config'), 'utf8')
+    const m = cfg.match(/AUTHORIZATION: basic ([A-Za-z0-9+/=]+)/i)
+    if (m) ghToken = Buffer.from(m[1], 'base64').toString().split(':').slice(1).join(':')
+  } catch {}
+}
+console.log('[status] github token present:', !!ghToken)
+
+const status = {
+  state: 'STARTING', address_bore: null, address_cf: null,
+  joined: false, spawned: false, players: null, attempt: 0,
+  error: null, run_id: process.env.GITHUB_RUN_ID || null,
+  updated_at: new Date().toISOString()
+}
+let pubChain = Promise.resolve()
+let statusSha = null
+async function writeStatusFile () {
+  if (!ghToken) { console.log('[status] no token, cannot write STATUS.json'); return }
+  const headers = { authorization: 'Bearer ' + ghToken, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'starrbot' }
+  const api = `https://api.github.com/repos/${REPO}/contents/STATUS.json`
+  for (let i = 0; i < 3; i++) {
     try {
-      if (!ghIssue) {
-        const r = await fetch('https://api.github.com/repos/swo476303-lang/Bug-star/issues', { method: 'POST', headers, body: JSON.stringify({ title: 'server status ' + new Date().toISOString(), body: msg }) })
-        const j = await r.json(); ghIssue = j.number; console.log('[publish] issue', r.status, ghIssue)
-      } else {
-        const r = await fetch(`https://api.github.com/repos/swo476303-lang/Bug-star/issues/${ghIssue}/comments`, { method: 'POST', headers, body: JSON.stringify({ body: msg }) })
-        console.log('[publish] comment', r.status)
-      }
-    } catch (e) { console.log('[publish] gh failed', e.message) }
-  })
+      const g = await fetch(api + '?ref=main', { headers })
+      if (g.status === 200) statusSha = (await g.json()).sha
+      else if (g.status === 404) statusSha = null
+      else console.log('[status] GET STATUS.json', g.status)
+      const body = { message: `status ${status.state} ${status.address_bore || ''} spawned=${status.spawned} [skip ci]`, branch: 'main', content: Buffer.from(JSON.stringify(status, null, 2) + '\n').toString('base64') }
+      if (statusSha) body.sha = statusSha
+      const r = await fetch(api, { method: 'PUT', headers, body: JSON.stringify(body) })
+      const j = await r.json().catch(() => ({}))
+      console.log('[status] PUT STATUS.json', r.status, j.message || (j.content && j.content.sha) || '')
+      if (r.status < 300) { statusSha = j.content && j.content.sha; return }
+      if (r.status === 409 || r.status === 422) { statusSha = null; continue }
+      return
+    } catch (e) { console.log('[status] write failed', e.message) }
+  }
+}
+function publish (state, extra = {}) {
+  Object.assign(status, extra)
+  if (state) status.state = state
+  status.updated_at = new Date().toISOString()
+  const line = JSON.stringify(status)
+  console.log('[publish]', line)
+  console.log(`::notice title=MCSTATUS::${line.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A')}`)
+  try { fetch(NTFY, { method: 'POST', body: line }).catch(() => {}) } catch {}
+  pubChain = pubChain.then(writeStatusFile).catch(() => {})
 }
 const sh = (cmd) => { console.log('[sh]', cmd); execSync(cmd, { stdio: 'inherit' }) }
 
@@ -54,28 +84,14 @@ function patch12670 () {
 }
 patch12670()
 const bedrock = require('bedrock-protocol')
-const { SignalStructure, SignalType } = require('nethernet/src/signalling')
-const { attachIdentity } = require('nethernet/src/identity')
-const idKeys = crypto.generateKeyPairSync('ec', { namedCurve: 'P-384' })
-function makeToken () {
-  const b64u = b => Buffer.from(b).toString('base64url')
-  const cpk = idKeys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
-  const now = Math.floor(Date.now() / 1000)
-  const header = b64u(JSON.stringify({ alg: 'ES384', typ: 'JWT' }))
-  const payload = b64u(JSON.stringify({ cpk, exp: now + 86400, iat: now, iss: 'self', nbf: now - 60, xid: '0', xname: username }))
-  const sig = crypto.sign('SHA384', Buffer.from(header + '.' + payload), { key: idKeys.privateKey, dsaEncoding: 'ieee-p1363' })
-  return header + '.' + payload + '.' + b64u(sig)
-}
 
 const host = '127.0.0.1'
 const port = 19132
 const username = 'StarrNovaBot'
 let attempt = 0
 let spawnedOnce = false
-let publicAddr = 'starting'
 
-// HTTPS to local BDS signalling (self-signed cert -> ignore)
-function localHttps (method, p, body) {
+function localHttp (method, p, body) {
   return new Promise((resolve, reject) => {
     const req = http.request({ host, port, path: p, method, timeout: 30000, headers: body ? { 'content-type': 'application/sdp' } : {} }, (res) => {
       let d = ''; res.on('data', c => { d += c }); res.on('end', () => resolve({ status: res.statusCode, body: d }))
@@ -86,27 +102,39 @@ function localHttps (method, p, body) {
   })
 }
 
+// HTTP signalling exactly like bedrock-protocol tools/vanillaClient.js:
+// wait for ICE complete, keep the offline identity line from the offer,
+// POST the full local SDP, strip identity from the answer, handleAnswer.
 function installHttpSignalling (client) {
   const nc = client.connection.nethernet
-  const candidates = []
   let offerSent = false
   nc.signalHandler = (signal) => {
-    if (signal.type === SignalType.CandidateAdd) { candidates.push(signal.data); return }
-    if (signal.type !== SignalType.ConnectRequest) return
-    if (offerSent) return; offerSent = true
+    if (signal.type !== 'CONNECTREQUEST' || offerSent) return
+    offerSent = true
     ;(async () => {
-      await new Promise(r => setTimeout(r, 2500))
-      let sdp = signal.data
-      const extra = candidates.filter(c => c && !sdp.includes(c)).map(c => 'a=' + c)
-      if (extra.length) sdp = sdp.split(/\r?\n/).filter(Boolean).concat(extra).join('\r\n') + '\r\n'
-      try { sdp = attachIdentity(sdp, { privateKey: idKeys.privateKey, token: makeToken(), domain: 'self' }); console.log('[sig] identity attached') } catch (e) { console.log('[sig] identity failed', e.message) }
-      const id = String(nc.networkId)
-      const r = await localHttps('POST', `/v1/join/${id}`, sdp)
+      const rtc = nc.rtcConnection
+      if (rtc.iceGatheringState !== 'complete') {
+        await new Promise((resolve, reject) => {
+          const to = setTimeout(() => reject(new Error('ICE gathering timeout')), 20000)
+          rtc.addEventListener('icegatheringstatechange', () => {
+            if (rtc.iceGatheringState === 'complete') { clearTimeout(to); resolve() }
+          })
+        })
+      }
+      const identity = signal.data.split(/\r?\n/).find(l => l.startsWith('a=identity:'))
+      if (!identity) throw new Error('offer missing offline identity')
+      const sdpOffer = rtc.localDescription.sdp.replace(/^m=/m, `${identity}\r\nm=`)
+      const r = await localHttp('POST', `/v1/join/${nc.networkId}`, sdpOffer)
       console.log('[sig] answer', r.status, 'len', r.body.length, r.body.slice(0, 120))
-      publish(`bot signalling answer ${r.status} addr=${publicAddr}`)
-      if (r.status >= 400) throw new Error('signalling HTTP ' + r.status)
-      nc.handleSignal(new SignalStructure(SignalType.ConnectResponse, nc.connectionId, r.body, nc.serverNetworkId))
-    })().catch(e => { console.log('[sig] ERROR', e.message); publish('bot sig error ' + e.message); try { client.close() } catch {} })
+      if (r.status >= 400 || !r.body.startsWith('v=')) throw new Error('signalling rejected HTTP ' + r.status + ' ' + r.body.slice(0, 160))
+      const sdp = r.body.split(/\r?\n/).filter(l => !l.startsWith('a=identity:')).join('\r\n')
+      await nc.handleAnswer({ data: sdp, networkId: nc.serverNetworkId })
+      console.log('[sig] answer applied')
+    })().catch(e => {
+      console.log('[sig] ERROR', e.message)
+      publish(spawnedOnce ? 'SPAWNED' : 'ERROR', { error: 'sig: ' + e.message })
+      try { client.close() } catch {}
+    })
   }
   nc._externalSignaling = true
   if (nc._pendingConnect) { nc._pendingConnect = false; nc.startOffer() }
@@ -114,6 +142,7 @@ function installHttpSignalling (client) {
 
 function startBot () {
   attempt++
+  status.attempt = attempt
   console.log(`[bot] attempt ${attempt}`)
   let client
   try {
@@ -122,7 +151,12 @@ function startBot () {
       transport: 'nethernet', nethernet: { signalling: 'http', networkId: 1n },
       skipPing: true, connectTimeout: 90000, pingTimeout: 15000
     })
-  } catch (e) { console.error('[bot] create failed', e.message); return setTimeout(startBot, 20000) }
+  } catch (e) {
+    console.error('[bot] create failed', e.message)
+    publish('ERROR', { error: 'create: ' + e.message })
+    return setTimeout(startBot, 20000)
+  }
+  client.prependOnceListener('session', () => { try { client.createClientChain(null, true) } catch (e) { console.log('[bot] chain', e.message) } })
   if (client.connection) { try { installHttpSignalling(client) } catch (e) { console.log('[sig] install failed', e.message) } } else client.once('connect_allowed', () => { try { installHttpSignalling(client) } catch (e) { console.log('[sig] install failed', e.message) } })
   let myPos = null; let target = null; let spawned = false; let tick = 0n; let myRuntimeId = null
   const chat = (message) => {
@@ -131,18 +165,17 @@ function startBot () {
       console.log('[bot] chat:', message)
     } catch (e) { console.error('chat failed', e.message) }
   }
-  client.on('join', () => { console.log('[bot] JOINED'); publish('bot JOINED addr=' + publicAddr) })
+  client.on('join', () => { console.log('[bot] JOINED'); publish(spawnedOnce ? 'SPAWNED' : 'JOINED', { joined: true }) })
   client.on('spawn', () => {
     spawned = true; spawnedOnce = true
     console.log('[bot] SPAWNED', JSON.stringify(myPos))
-    publish('bot SPAWNED addr=' + publicAddr)
-    setTimeout(() => chat('我來了 這是我開的伺服器 我在這裡陪你'), 2000)
+    publish('SPAWNED', { joined: true, spawned: true, error: null })
+    setTimeout(() => chat('我來了 這是我開的伺服器 我先進來等你'), 2000)
   })
   client.on('start_game', (p) => { myRuntimeId = p.runtime_entity_id; myPos = p.player_position })
   client.on('add_player', (p) => {
     console.log('[bot] player seen', p.username)
-    publish('player seen ' + p.username + ' addr=' + publicAddr)
-    if (p.username !== username) { target = { runtimeId: String(p.runtime_id), position: p.position, name: p.username }; setTimeout(() => chat('你來了 我在你旁邊'), 1500) }
+    if (p.username !== username) { target = { runtimeId: String(p.runtime_id), position: p.position, name: p.username }; setTimeout(() => chat('你來了 我在這裡陪你'), 1500) }
   })
   client.on('move_player', (p) => {
     const id = String(p.runtime_id)
@@ -153,14 +186,15 @@ function startBot () {
     if (!p.message || p.source_name === username) return
     if (p.message.includes('你好')) chat('你好呀 我在這裡陪你')
   })
-  client.on('kick', (p) => { console.log('[bot] KICK', JSON.stringify(p)); publish('bot KICK ' + JSON.stringify(p).slice(0, 200)) })
+  client.on('kick', (p) => { console.log('[bot] KICK', JSON.stringify(p)); publish(spawnedOnce ? 'SPAWNED' : 'ERROR', { error: 'kick: ' + JSON.stringify(p).slice(0, 200) }) })
   client.on('disconnect', (p) => console.log('[bot] DISCONNECT', JSON.stringify(p)))
-  client.on('error', (e) => console.log('[bot] ERROR', e && e.message))
+  client.on('error', (e) => { console.log('[bot] ERROR', e && e.message); if (!spawned) publish('ERROR', { error: 'client: ' + (e && e.message) }) })
   let closed = false
   client.on('close', () => {
     if (closed) return; closed = true
     console.log('[bot] closed spawned=' + spawned)
-    setTimeout(startBot, spawned ? 10000 : 20000)
+    if (!spawnedOnce) publish('ERROR', { error: 'closed before spawn attempt ' + attempt })
+    setTimeout(startBot, spawned ? 10000 : 15000)
   })
   const moveTimer = setInterval(() => {
     if (closed) return clearInterval(moveTimer)
@@ -184,8 +218,29 @@ function startBot () {
   }, 50)
 }
 
+function spawnBore (ports) {
+  if (!ports.length) { publish(status.state, { error: 'bore all ports failed' }); return }
+  const p = ports[0]
+  const args = ['local', '19132', '--to', 'bore.pub']
+  if (p) args.push('--port', String(p))
+  console.log('[bore] trying', args.join(' '))
+  const bore = spawn('./bore', args)
+  let got = false
+  const onData = d => {
+    const s = String(d); process.stdout.write('[bore] ' + s)
+    const m = s.match(/bore\.pub:(\d+)/)
+    if (m && !got) { got = true; publish(spawnedOnce ? 'SPAWNED' : 'ADDRESS', { address_bore: 'bore.pub:' + m[1] }) }
+  }
+  bore.stdout.on('data', onData); bore.stderr.on('data', onData)
+  bore.on('exit', c => {
+    console.log('[bore] exit', c, 'got', got)
+    if (!got) spawnBore(ports.slice(1))
+    else setTimeout(() => spawnBore(ports), 5000)
+  })
+}
+
 async function main () {
-  publish('server starting ' + new Date().toISOString())
+  publish('STARTING')
   const dir = path.join(process.cwd(), 'bds')
   fs.mkdirSync(dir, { recursive: true })
   const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
@@ -194,19 +249,14 @@ async function main () {
     const r = await fetch('https://net-secondary.web.minecraft-services.net/api/v1.0/download/links')
     const j = await r.json()
     urls = (j.result?.links || []).filter(l => /linux/i.test(l.downloadType || '') && !/preview/i.test(l.downloadType || '')).map(l => l.link)
-    publish('download links ' + JSON.stringify(urls))
-  } catch (e) { publish('links api failed ' + e.message) }
+  } catch (e) { console.log('links api failed', e.message) }
   for (const v of ['1.26.70.3', '1.26.70.2', '1.26.70.1', '1.26.66.1']) urls.push(`https://www.minecraft.net/bedrockdedicatedserver/bin-linux/bedrock-server-${v}.zip`)
   let got = null
   for (const u of urls) {
-    try {
-      sh(`curl -fsSL -A "${UA}" --retry 2 -o bds.zip "${u}"`)
-      got = u; break
-    } catch { console.log('[bds] failed', u); publish('bds dl failed ' + u) }
+    try { sh(`curl -fsSL -A "${UA}" --retry 2 -o bds.zip "${u}"`); got = u; break } catch { console.log('[bds] failed', u) }
   }
-  if (!got) { publish('BDS download FAILED'); process.exit(1) }
-  publish('BDS downloaded ' + got)
-  sh(`cd bds && unzip -oq ../bds.zip && chmod +x bedrock_server`)
+  if (!got) { publish('ERROR', { error: 'BDS download failed' }); process.exit(1) }
+  sh('cd bds && unzip -oq ../bds.zip && chmod +x bedrock_server')
   let props = fs.readFileSync(path.join(dir, 'server.properties'), 'utf8')
   const set = (k, v) => { props = props.replace(new RegExp('^' + k + '=.*$', 'm'), `${k}=${v}`) }
   set('server-name', 'StarrWorld'); set('gamemode', 'survival'); set('difficulty', 'easy')
@@ -218,32 +268,39 @@ async function main () {
   const bds = spawn('./bedrock_server', [], { cwd: dir, env: { ...process.env, LD_LIBRARY_PATH: '.' } })
   bds.stdout.on('data', d => process.stdout.write('[bds] ' + d))
   bds.stderr.on('data', d => process.stdout.write('[bds-err] ' + d))
-  bds.on('exit', c => { publish('BDS exited ' + c); process.exit(1) })
+  bds.on('exit', c => { publish('ERROR', { error: 'BDS exited ' + c }); process.exit(1) })
 
-  // wait for signalling endpoint
+  let up = false
   for (let i = 0; i < 60; i++) {
     await new Promise(r => setTimeout(r, 2000))
-    try { const r = await localHttps('GET', '/v1/join'); console.log('[bds] join info', r.status, r.body.slice(0, 200)); if (r.status === 200) break } catch (e) { console.log('[bds] not up yet', e.message) }
+    try { const r = await localHttp('GET', '/v1/join'); console.log('[bds] join info', r.status, r.body.slice(0, 200)); if (r.status === 200) { up = true; break } } catch (e) { console.log('[bds] not up yet', e.message) }
   }
-  publish('BDS up ' + got)
+  if (!up) { publish('ERROR', { error: 'BDS signalling never came up' }); process.exit(1) }
+  publish('ADDRESS', { error: null })
 
-  // bore TCP tunnel (signalling)
   try {
     sh('curl -fsSL -o bore.tar.gz https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz && tar xzf bore.tar.gz && chmod +x bore')
-    const bore = spawn('./bore', ['local', '19132', '--to', 'bore.pub'])
-    bore.stdout.on('data', d => { const s = String(d); process.stdout.write('[bore] ' + s); const m = s.match(/bore\.pub:(\d+)/); if (m) { publicAddr = 'bore.pub:' + m[1]; publish('ADDRESS ' + publicAddr) } })
-    bore.stderr.on('data', d => { const s = String(d); process.stdout.write('[bore] ' + s); const m = s.match(/bore\.pub:(\d+)/); if (m) { publicAddr = 'bore.pub:' + m[1]; publish('ADDRESS ' + publicAddr) } })
-  } catch (e) { publish('bore failed ' + e.message) }
+    spawnBore([28473, 39132, 47531, 0])
+  } catch (e) { publish(status.state, { error: 'bore dl: ' + e.message }) }
 
-  // cloudflared quick tunnel backup (https signalling on 443)
   try {
     sh('curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 && chmod +x cloudflared')
-    const cf = spawn('./cloudflared', ['tunnel', '--no-autoupdate', '--url', 'https://localhost:19132'])
-    const onData = d => { const s = String(d); process.stdout.write('[cf] ' + s); const m = s.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/); if (m) publish('CFADDRESS ' + m[0].replace('https://', '') + ':443') }
+    const cf = spawn('./cloudflared', ['tunnel', '--no-autoupdate', '--url', 'http://localhost:19132'])
+    const onData = d => {
+      const s = String(d); process.stdout.write('[cf] ' + s)
+      const m = s.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/)
+      if (m && !status.address_cf) publish(spawnedOnce ? 'SPAWNED' : 'ADDRESS', { address_cf: m[0].replace('https://', '') + ':443' })
+    }
     cf.stdout.on('data', onData); cf.stderr.on('data', onData)
-  } catch (e) { publish('cloudflared failed ' + e.message) }
+  } catch (e) { console.log('cloudflared failed', e.message) }
 
-  setInterval(() => publish('alive addr=' + publicAddr + ' spawned=' + spawnedOnce), 300000)
+  setInterval(async () => {
+    try {
+      const r = await localHttp('GET', '/v1/join')
+      const j = JSON.parse(r.body)
+      publish(spawnedOnce ? 'SPAWNED' : status.state, { players: j.players })
+    } catch {}
+  }, 60000)
   startBot()
 }
-main().catch(e => { publish('main error ' + e.message); console.error(e); process.exit(1) })
+main().catch(e => { publish('ERROR', { error: 'main: ' + e.message }); console.error(e); process.exit(1) })
