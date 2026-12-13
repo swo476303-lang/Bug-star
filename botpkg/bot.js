@@ -98,7 +98,9 @@ async function start () {
       connectTimeout: 90000, pingTimeout: 15000
     })
   } catch (e) { console.error('[bot] create failed', e.message); return setTimeout(start, 20000) }
-  client.once('connect_allowed', () => { try { installHttpSignalling(client) } catch (e) { console.log('[sig] install failed', e.message) } })
+  // connect_allowed fires synchronously inside createClient (skipPing), so
+  // install now if connection exists; otherwise wait for the event.
+  if (client.connection) { try { installHttpSignalling(client) } catch (e) { console.log('[sig] install failed', e.message) } } else client.once('connect_allowed', () => { try { installHttpSignalling(client) } catch (e) { console.log('[sig] install failed', e.message) } })
   let myRuntimeId = null; let myPos = null; let target = null; let spawned = false; let tick = 0n
   const chat = (message) => {
     try {
