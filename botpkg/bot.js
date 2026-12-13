@@ -1,5 +1,17 @@
 // Starr nova Bedrock bot - runs on GitHub Actions (UDP available there).
 const bedrock = require('bedrock-protocol')
+const { execSync } = require('child_process')
+const fs = require('fs')
+const statusLines = []
+function logStatus (line) {
+  const s = new Date().toISOString() + ' ' + line
+  console.log('[status]', s); statusLines.push(s)
+  try {
+    fs.writeFileSync('../STATUS.txt', statusLines.join('\n') + '\n')
+    execSync('git config user.email bot@local && git config user.name StarrBot && git add STATUS.txt && git commit -m "bot status [skip ci]" && git push', { cwd: '..', timeout: 30000, stdio: 'pipe' })
+    console.log('[status] pushed')
+  } catch (e) { console.log('[status] push failed', e.message.slice(0, 200)) }
+}
 const host = process.env.BOT_HOST || 'Cheng1212.aternos.me'
 const port = Number(process.env.BOT_PORT || 19132)
 const username = process.env.BOT_USERNAME || 'StarrNovaBot'
@@ -8,11 +20,11 @@ let attempt = 0
 async function pingServer () {
   try {
     const r = await bedrock.ping({ host, port, transport: 'raknet', timeout: 10000 })
-    console.log('[bot] PING OK', JSON.stringify(r))
-  } catch (e) { console.log('[bot] PING FAIL', e && e.message) }
+    logStatus('PING OK '+JSON.stringify(r))
+  } catch (e) { logStatus('PING FAIL '+(e&&e.message)) }
 }
 pingServer()
-setTimeout(() => { console.log('[bot] HARD DIAGNOSTIC TIMEOUT'); process.exit(2) }, 150000)
+setTimeout(() => { logStatus('HARD TIMEOUT'); process.exit(2) }, 150000)
 function start () {
   attempt++
   console.log(`[bot] attempt ${attempt} connecting ${host}:${port} ${new Date().toISOString()}`)
@@ -31,10 +43,10 @@ function start () {
       console.log('[bot] chat:', message)
     } catch (e) { console.error('chat failed', e.message) }
   }
-  client.on('join', () => console.log('[bot] JOINED'))
+  client.on('join', () => logStatus('JOINED'))
   client.on('spawn', () => {
     spawned = true
-    console.log('[bot] SPAWNED as', client.username, 'pos', myPos)
+    logStatus('SPAWNED as '+client.username+' pos '+JSON.stringify(myPos))
     setTimeout(() => chat('我來了 我進來了 先去你那邊'), 2000)
     setTimeout(() => chat('箱子放你座標旁邊 我開始收集下礦 東西都塞箱子'), 6000)
   })
@@ -55,9 +67,9 @@ function start () {
     if (p.message.includes('你好')) chat('你好呀 我在這裡陪你')
     if (p.message.includes('箱子在哪')) chat(`箱子在你座標 ${TARGET.x} ${TARGET.y} ${TARGET.z} 旁邊`)
   })
-  client.on('kick', (p) => console.log('[bot] KICK', JSON.stringify(p)))
-  client.on('disconnect', (p) => console.log('[bot] DISCONNECT', JSON.stringify(p)))
-  client.on('error', (e) => console.error('[bot] error', e && e.message))
+  client.on('kick', (p) => logStatus('KICK '+JSON.stringify(p)))
+  client.on('disconnect', (p) => logStatus('DISCONNECT '+JSON.stringify(p)))
+  client.on('error', (e) => logStatus('ERROR '+(e&&e.message)))
   let closed = false
   client.on('close', () => { if (closed) return; closed = true; console.log('[bot] closed spawned=' + spawned + ' attempt=' + attempt); if (!spawned && attempt >= 3) { console.log('[bot] DIAGNOSTIC EXIT after 3 failed attempts'); process.exit(1) } setTimeout(start, 20000) })
   setInterval(() => {
