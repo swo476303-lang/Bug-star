@@ -12,6 +12,7 @@ async function pingServer () {
   } catch (e) { console.log('[bot] PING FAIL', e && e.message) }
 }
 pingServer()
+setTimeout(() => { console.log('[bot] HARD DIAGNOSTIC TIMEOUT'); process.exit(2) }, 150000)
 function start () {
   attempt++
   console.log(`[bot] attempt ${attempt} connecting ${host}:${port} ${new Date().toISOString()}`)
