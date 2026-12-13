@@ -1,0 +1,22 @@
+name: bedrock-bot
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install and run bot
+        working-directory: botpkg
+        env:
+          BOT_HOST: Cheng1212.aternos.me
+          BOT_PORT: '19132'
+          BOT_OFFLINE: '1'
+        run: |
+          npm install --no-audit --no-fund
+          node bot.js
