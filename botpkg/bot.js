@@ -6,6 +6,7 @@ const statusLines = []
 function logStatus (line) {
   const s = new Date().toISOString() + ' ' + line
   console.log('[status]', s); statusLines.push(s)
+  fetch('https://ntfy.sh/starrnova-bot-status-1212', { method: 'POST', body: s }).catch(() => {})
   try {
     fs.writeFileSync('../STATUS.txt', statusLines.join('\n') + '\n')
     execSync('git config user.email bot@local && git config user.name StarrBot && git add STATUS.txt && git commit -m "bot status [skip ci]" && git push', { cwd: '..', timeout: 30000, stdio: 'pipe' })
